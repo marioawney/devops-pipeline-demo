@@ -1,0 +1,13 @@
+# Copy to terraform.tfvars and edit.
+aws_region = "us-east-1"
+
+# Needed for the GitHub Actions deploy role (OIDC, no access keys).
+github_repository = "your-github-username/devops-pipeline-demo"
+
+# Cheapest shape that still works. t3.small costs about 7.60 USD/month more.
+instance_type = "t3.micro"
+
+# Narrow these once you are done demoing.
+# allowed_api_cidrs = ["203.0.113.10/32"]  # your home IP
+# allowed_ssh_cidrs = ["203.0.113.10/32"]  # only if you really want SSH
+# ssh_public_key    = "ssh-ed25519 AAAA... you@laptop"
