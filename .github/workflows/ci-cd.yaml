@@ -1,0 +1,145 @@
+name: ci-cd
+
+# Every push to main: test, build, push to ECR, deploy to the k3s node.
+#
+# Repository configuration this workflow needs (Settings -> Secrets and
+# variables -> Actions):
+#   secret    AWS_ROLE_ARN      terraform output -raw github_actions_role_arn
+#   secret    KUBECONFIG_B64    base64 of the kubeconfig from SSM
+#   variable  ECR_REPOSITORY    terraform output -raw ecr_repository_url
+#   variable  AWS_REGION        optional, defaults to us-east-1
+#
+# No AWS access keys are stored: the job trades a short-lived GitHub OIDC
+# token for a role, which is why `id-token: write` is required below.
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: ci-cd-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+  ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY }}
+  K8S_NAMESPACE: devops-demo
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: app/requirements-dev.txt
+
+      - name: Install dependencies
+        run: pip install -r app/requirements-dev.txt
+
+      - name: Run tests
+        working-directory: app
+        run: python -m pytest -q
+
+  build-and-deploy:
+    name: Build, push, deploy
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check required configuration
+        run: |
+          set -eu
+          if [ -z "${ECR_REPOSITORY}" ]; then
+            echo "::error::Set the ECR_REPOSITORY repository variable to the output of 'terraform output -raw ecr_repository_url'."
+            exit 1
+          fi
+          if [ -z "${{ secrets.AWS_ROLE_ARN }}" ]; then
+            echo "::error::Set the AWS_ROLE_ARN secret to the output of 'terraform output -raw github_actions_role_arn'."
+            exit 1
+          fi
+
+      - name: Configure AWS credentials from GitHub OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Log in to ECR
+        run: |
+          set -eu
+          registry="${ECR_REPOSITORY%%/*}"
+          aws ecr get-login-password --region "${AWS_REGION}" \
+            | docker login --username AWS --password-stdin "${registry}"
+
+      - name: Build and push the image
+        run: |
+          set -eu
+          image="${ECR_REPOSITORY}:${GITHUB_SHA}"
+          docker build --tag "${image}" ./app
+          docker push "${image}"
+          echo "IMAGE=${image}" >> "${GITHUB_ENV}"
+
+      - name: Write the kubeconfig
+        run: |
+          set -eu
+          if [ -z "${{ secrets.KUBECONFIG_B64 }}" ]; then
+            echo "::error::Set the KUBECONFIG_B64 secret (base64 of the kubeconfig from SSM)."
+            exit 1
+          fi
+          mkdir -p "${HOME}/.kube"
+          printf '%s' "${{ secrets.KUBECONFIG_B64 }}" | base64 --decode > "${HOME}/.kube/config"
+          chmod 600 "${HOME}/.kube/config"
+          kubectl version --client
+
+      - name: Refresh the ECR pull secret in the cluster
+        run: |
+          set -eu
+          registry="${ECR_REPOSITORY%%/*}"
+          kubectl -n "${K8S_NAMESPACE}" create secret docker-registry ecr-credentials \
+            --docker-server="${registry}" \
+            --docker-username=AWS \
+            --docker-password="$(aws ecr get-login-password --region "${AWS_REGION}")" \
+            --dry-run=client --output=yaml | kubectl apply -f -
+
+      - name: Deploy
+        run: |
+          set -eu
+          sed -i "s|IMAGE_PLACEHOLDER|${IMAGE}|g; s|IMAGE_TAG_PLACEHOLDER|${GITHUB_SHA}|g" k8s/app.yaml
+          kubectl apply -k k8s/
+          kubectl -n "${K8S_NAMESPACE}" rollout status deployment/api --timeout=180s
+
+      - name: Smoke test the public URL
+        run: |
+          set -eu
+          host="$(kubectl -n "${K8S_NAMESPACE}" get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="ExternalIP")].address}')"
+          url="http://${host}:30080"
+          for attempt in $(seq 1 10); do
+            if curl --fail --silent --show-error "${url}/healthz"; then
+              echo "healthy at ${url}"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::${url}/healthz did not answer"
+          exit 1
+
+      - name: Show pod state when something failed
+        if: failure()
+        run: |
+          kubectl -n "${K8S_NAMESPACE}" get pods -o wide || true
+          kubectl -n "${K8S_NAMESPACE}" describe pods | tail -n 60 || true
+          kubectl -n "${K8S_NAMESPACE}" logs -l app=api --tail=80 || true
