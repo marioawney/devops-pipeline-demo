@@ -55,6 +55,11 @@ jobs:
   build-and-deploy:
     name: Build, push, deploy
     needs: test
+    # Deploy runs only once the repository is configured for AWS. A fresh clone
+    # has no ECR_REPOSITORY variable and no role secret, and failing here made
+    # the checks on main look broken. Set the variable and the deploy path below
+    # runs unchanged.
+    if: ${{ vars.ECR_REPOSITORY != '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
