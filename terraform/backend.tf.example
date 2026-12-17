@@ -1,0 +1,18 @@
+# Optional: keep Terraform state in S3 instead of on your laptop.
+#
+# 1. Run terraform/bootstrap once and copy its backend_block output here as
+#    backend.tf.
+# 2. terraform init -migrate-state
+#
+# With Terraform 1.10 or newer you can drop the DynamoDB table and lock with
+# S3 alone:
+#
+#   terraform {
+#     backend "s3" {
+#       bucket       = "devops-pipeline-demo-tfstate-123456789012"
+#       key          = "devops-pipeline-demo/terraform.tfstate"
+#       region       = "us-east-1"
+#       encrypt      = true
+#       use_lockfile = true
+#     }
+#   }
