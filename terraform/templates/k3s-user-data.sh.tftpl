@@ -1,0 +1,67 @@
+#!/bin/bash
+# Cloud-init script for the k3s node.
+#
+# Rendered by Terraform: values it fills in are gone, shell variables are
+# escaped with a double dollar sign. Everything it does is logged to
+# /var/log/k3s-bootstrap.log and /var/log/cloud-init-output.log.
+set -euo pipefail
+exec > >(tee -a /var/log/k3s-bootstrap.log) 2>&1
+
+PROJECT="${project_name}"
+PUBLIC_IP="${public_ip}"
+REGION="${aws_region}"
+KUBECONFIG_PARAM="${kubeconfig_param}"
+
+echo "bootstrap start $(date -Is) for $${PROJECT}"
+
+# 1. Swap. t3.micro has 1 GB of RAM, which is tight for k3s plus Postgres.
+if ! swapon --show | grep -q '/swapfile'; then
+  fallocate -l ${swap_size} /swapfile || dd if=/dev/zero of=/swapfile bs=1M count=2048
+  chmod 600 /swapfile
+  mkswap /swapfile
+  swapon /swapfile
+  echo '/swapfile none swap sw 0 0' >> /etc/fstab
+  echo "swap enabled: $(swapon --show --noheadings)"
+fi
+
+# 2. AWS CLI v2. Amazon Linux 2023 does not ship it and the node needs it to
+#    publish its own kubeconfig.
+if ! command -v aws >/dev/null 2>&1; then
+  dnf install -y unzip
+  curl -sSL "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o /tmp/awscliv2.zip
+  unzip -q -o /tmp/awscliv2.zip -d /tmp
+  /tmp/aws/install
+fi
+aws --version
+
+# 3. k3s: one server node, no Traefik and no ServiceLB (the app is exposed with
+#    a NodePort instead), no metrics-server (nothing here needs it).
+curl -sfL https://get.k3s.io -o /tmp/k3s-install.sh
+INSTALL_K3S_EXEC="server --write-kubeconfig-mode 0644 --tls-san $${PUBLIC_IP} --disable traefik --disable servicelb --disable metrics-server" \
+  K3S_TOKEN="${k3s_token}" \
+  sh /tmp/k3s-install.sh
+
+# 4. Wait for the API, then publish the kubeconfig to SSM so you and the
+#    GitHub Actions job can fetch it.
+for i in $(seq 1 60); do
+  if /usr/local/bin/kubectl get --raw /readyz >/dev/null 2>&1; then
+    echo "k3s API answered after $${i} checks"
+    break
+  fi
+  sleep 5
+done
+
+sed "s|127.0.0.1|$${PUBLIC_IP}|" /etc/rancher/k3s/k3s.yaml > /tmp/kubeconfig.yaml
+chmod 600 /tmp/kubeconfig.yaml
+
+for i in $(seq 1 12); do
+  if aws ssm put-parameter --region "$${REGION}" --name "$${KUBECONFIG_PARAM}" \
+      --type SecureString --overwrite --value "file:///tmp/kubeconfig.yaml"; then
+    echo "kubeconfig published to $${KUBECONFIG_PARAM}"
+    break
+  fi
+  echo "publishing kubeconfig failed, retrying in 10s"
+  sleep 10
+done
+
+echo "bootstrap finished $(date -Is)"
