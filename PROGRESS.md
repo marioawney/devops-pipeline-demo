@@ -2,6 +2,9 @@
 
 A running build log for this project. Newest entry first.
 
+## 18 December 2026
+
+- Updated checkout, Python setup and AWS credentials actions to Node 24-compatible releases after GitHub flagged a Node 20 deprecation. The Test job passed; build, push and deploy remained skipped.
 ## 17 December 2026
 
 - Created the repository and pushed the 28 project files: the FastAPI app and its tests, the Terraform roots, the Kubernetes manifests, the CI workflow and the README.
